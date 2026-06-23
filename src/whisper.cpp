@@ -8790,10 +8790,36 @@ static void median_filter(struct ggml_tensor * dst , const struct ggml_tensor * 
         return;
     }
     int filter_width = ((median_filter_user_data *) userdata)->filter_width;
-    WHISPER_ASSERT(filter_width < a->ne[2]);
     WHISPER_ASSERT(filter_width % 2);
     WHISPER_ASSERT(ggml_n_dims(a) == 3);
     WHISPER_ASSERT(a->type == GGML_TYPE_F32);
+
+    // Zoidberg patch: short DTW segments (fewer frames than the median filter width)
+    // used to trip `WHISPER_ASSERT(filter_width < a->ne[2])` and abort the whole
+    // process. This happens for tiny whisper segments (e.g. a sub-second [DRUMMING]
+    // cue at a music->speech transition) that we cannot prevent upstream. The reflect
+    // padding below only stays in bounds when the half-window does not exceed the
+    // available frames, so clamp the effective width down to the largest odd value
+    // that fits, and skip filtering entirely when there is too little to smooth.
+    if (filter_width >= a->ne[2]) {
+        filter_width = (int) a->ne[2] - 1;
+        if (filter_width % 2 == 0) {
+            filter_width -= 1;          // largest odd width that fits the segment
+        }
+    }
+    if (filter_width < 3) {
+        // Nothing meaningful to median-filter (a 1-wide median is the identity);
+        // copy the input through unchanged so DTW still produces timestamps.
+        for (int64_t i = 0; i < a->ne[0]; ++i) {
+            for (int64_t j = 0; j < a->ne[1]; ++j) {
+                for (int64_t k = 0; k < a->ne[2]; ++k) {
+                    whisper_set_f32_nd(dst, i, j, k, 0, whisper_get_f32_nd(a, i, j, k, 0));
+                }
+            }
+        }
+        return;
+    }
+    WHISPER_ASSERT(filter_width < a->ne[2]);
 
     std::vector<float> filter;
     filter.reserve(filter_width);
